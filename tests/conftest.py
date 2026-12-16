@@ -1,13 +1,9 @@
 import zipfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
 import pytest
-import shapely
-
-from ocr.duck import duckdb_connect
-from ocr.geoparquet import bbox_sql
 
 
 @pytest.fixture
@@ -16,25 +12,6 @@ def local_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / 'store'
     monkeypatch.setenv('OCR_STORAGE_LOCAL_ROOT', str(root))
     return root
-
-
-@pytest.fixture
-def overture_source(tmp_path: Path) -> Callable[[Mapping[str, shapely.Geometry]], Path]:
-    """Writes Overture-like buildings: id, CRS84 geometry, bbox."""
-
-    def write(geoms: Mapping[str, shapely.Geometry]) -> Path:
-        out = tmp_path / 'source.parquet'
-        rows = ', '.join(f"('{k}', '{g.wkt}')" for k, g in geoms.items())
-        with duckdb_connect() as con:
-            con.sql(f"""
-                COPY (SELECT id, geometry, {bbox_sql('geometry')} AS bbox FROM (
-                    SELECT id, ST_SetCRS(ST_GeomFromText(wkt), 'OGC:CRS84') AS geometry
-                    FROM (VALUES {rows}) t(id, wkt)))
-                TO '{out}' (FORMAT parquet)
-            """)
-        return out
-
-    return write
 
 
 @pytest.fixture

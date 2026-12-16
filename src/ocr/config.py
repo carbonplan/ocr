@@ -70,20 +70,6 @@ class StorageConfig(pydantic_settings.BaseSettings):
             return False
         return True
 
-    def delete_prefix(self, prefix: str, chunk: int = 20_000) -> None:
-        """Delete every object under `prefix`. obstore sends S3 DeleteObjects of 1000 keys, 20 at a
-        time, and retries (`object_store` config); chunks only give progress output.
-        """
-        _check_prefix(prefix)  # '' and '/' list the whole bucket
-        store = self.object_store()
-        paths = [m['path'] for batch in obstore.list(store, prefix=prefix) for m in batch]
-        for i in range(0, len(paths), chunk):
-            obstore.delete(store, paths[i : i + chunk])
-            done = min(i + chunk, len(paths))
-            print(f'\rdeleting {prefix}: {done}/{len(paths)}', end='', flush=True)
-        if paths:
-            print()
-
 
 class Risk(StrEnum):
     FIRE = 'fire'

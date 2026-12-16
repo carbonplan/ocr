@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, create_model
 from topozarr import create_pyramid
 
 from ocr.buildings import CONUS, PointSamplingStrategy, sample_buildings
-from ocr.config import OutputPaths, Risk, StorageConfig, open_store
+from ocr.config import OutputPaths, Risk, StorageConfig, _check_prefix, open_store
 from ocr.lod import write_buildings_lod
 from ocr.multiscales import drop_levels, write_multiscales
 from ocr.regions import RegionLevel
@@ -172,6 +172,20 @@ def _exists(cfg: StorageConfig, key: str) -> bool:
     return cfg.exists(key) or any(obstore.list(cfg.object_store(), prefix=key, chunk_size=1))
 
 
+def _delete_prefix(prefix: str, chunk: int = 20_000) -> None:
+    """Delete every object under `prefix`. obstore sends S3 DeleteObjects of 1000 keys, 20 at a
+    time, and retries (`object_store` config); chunks only give progress output.
+    """
+    _check_prefix(prefix)  # '' and '/' list the whole bucket
+    store = StorageConfig().object_store()
+    paths = [m['path'] for batch in obstore.list(store, prefix=prefix) for m in batch]
+    for i in range(0, len(paths), chunk):
+        obstore.delete(store, paths[i : i + chunk])
+        print(f'\rdeleting {prefix}: {min(i + chunk, len(paths))}/{len(paths)}', end='', flush=True)
+    if paths:
+        print()
+
+
 # Stages take (spec, out, overwrite, **util kwargs). Storage is the hand-off: each reads what an
 # earlier one wrote (`preflight`'s `reads`).
 
@@ -189,7 +203,7 @@ def plan_score(spec: RiskSpec, out: OutputPaths, overwrite: bool, **kw: Any) -> 
         # Overwrite deletes the whole store; a subset would leave every other region NaN.
         raise ValueError('--overwrite deletes every region; drop region_ids or --overwrite')
     if overwrite:
-        StorageConfig().delete_prefix(out.store)
+        _delete_prefix(out.store)
     if todo := spec.score_parts(out, **kw):
         _drop_pyramid(out)
     return todo
@@ -206,7 +220,7 @@ def score(spec: RiskSpec, out: OutputPaths, overwrite: bool, **kw: Any) -> None:
     fn = score_fn(spec)
     if spec.score_parts is None:
         if overwrite:
-            StorageConfig().delete_prefix(out.store)
+            _delete_prefix(out.store)
         fn(out, **kw)
         return
     # A Coiled task writes its one part; the driver planned (and overwrote) already.
@@ -239,7 +253,7 @@ def regions(spec: RiskSpec, out: OutputPaths, overwrite: bool, **kw: Any) -> Non
     # (a bbox run writes fewer); levels not run are kept. nation/states are single files, so no-ops.
     if overwrite:
         for level in kw.get('levels', tuple(RegionLevel)):
-            StorageConfig().delete_prefix(f'{out.regions}/{level}')
+            _delete_prefix(f'{out.regions}/{level}')
     # ponytail: all levels in one job; fan out per TIGER level if the CONUS timing runs need it.
     write_regions(out, **kw)
 

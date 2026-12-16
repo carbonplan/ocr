@@ -30,16 +30,22 @@ BLOCKS = {
 
 
 @pytest.fixture
-def inputs(tmp_path: Path, overture_source) -> dict[str, Path]:
+def inputs(tmp_path: Path) -> dict[str, Path]:
     rng = np.random.default_rng(3)
     n = 3000
     x = -105.4 + rng.random(n) * 0.3
     y = 39.9 + rng.random(n) * 0.2
     boxes = shapely.box(x, y, x + 1e-4, y + 1e-4)
-    source = overture_source({f'b{i}': g for i, g in enumerate(boxes)})
-    p = {'source': source, 'blocks': tmp_path / 'blocks.parquet'}
+    p = {'source': tmp_path / 'source.parquet', 'blocks': tmp_path / 'blocks.parquet'}
+    rows = ', '.join(f"('b{i}', '{g.wkt}')" for i, g in enumerate(boxes))
     blocks = ', '.join(f"('{k}', ST_MakeEnvelope{v})" for k, v in BLOCKS.items())
     with duckdb_connect() as con:
+        con.sql(f"""
+            COPY (SELECT id, geometry, {bbox_sql('geometry')} AS bbox FROM (
+                SELECT id, ST_SetCRS(ST_GeomFromText(wkt), 'OGC:CRS84') AS geometry
+                FROM (VALUES {rows}) t(id, wkt)))
+            TO '{p['source']}' (FORMAT parquet)
+        """)
         con.sql(f"""
             COPY (SELECT GEOID, geometry, {bbox_sql('geometry')} AS bbox
                   FROM (VALUES {blocks}) t(GEOID, geometry))
@@ -187,9 +193,29 @@ def test_preflight_tiger(local_root: Path) -> None:
     ]
 
 
+def test_delete_prefix_local(local_root: Path) -> None:
+    for key in ('a/b/x', 'a/b/c/y', 'a/bc/z'):
+        (local_root / key).parent.mkdir(parents=True, exist_ok=True)
+        (local_root / key).touch()
+    stages._delete_prefix('a/b')
+    assert sorted(str(f.relative_to(local_root)) for f in local_root.rglob('*') if f.is_file()) == [
+        'a/bc/z'
+    ]
+
+
+@pytest.mark.parametrize('prefix', ['', '/', '/a', 'a/', '..'])
+def test_delete_prefix_rejects_bad_prefix(prefix: str, local_root: Path):
+    # obstore lists the whole bucket for '' and '/'.
+    (local_root / 'a').mkdir(parents=True)
+    (local_root / 'a/x').touch()
+    with pytest.raises(ValueError, match='prefix'):
+        stages._delete_prefix(prefix)
+    assert (local_root / 'a/x').exists()
+
+
 def test_score_overwrite_deletes_store(monkeypatch: pytest.MonkeyPatch) -> None:
     deleted, scored = [], MagicMock()
-    monkeypatch.setattr(StorageConfig, 'delete_prefix', deleted.append)
+    monkeypatch.setattr(stages, '_delete_prefix', deleted.append)
     monkeypatch.delenv(stages.TASK_INPUT, raising=False)
     monkeypatch.setattr(stages, '_drop_pyramid', lambda out: None)  # no store here
     out = OutputPaths(Risk.FLOOD, 'v2.0.0')
@@ -203,7 +229,7 @@ def test_score_overwrite_deletes_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_score_without_parts_is_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
     deleted, scored, dropped = [], MagicMock(), MagicMock()
-    monkeypatch.setattr(StorageConfig, 'delete_prefix', deleted.append)
+    monkeypatch.setattr(stages, '_delete_prefix', deleted.append)
     monkeypatch.setattr(stages, '_drop_pyramid', dropped)
     out = OutputPaths(Risk.FLOOD, 'v2.0.0')
     spec = dataclasses.replace(RISKS[Risk.FLOOD], score=scored)
@@ -218,7 +244,7 @@ def test_score_overwrite_with_subset_raises_before_deleting(
 ) -> None:
     # A subset with overwrite would delete every other region.
     deleted = MagicMock()
-    monkeypatch.setattr(StorageConfig, 'delete_prefix', deleted)
+    monkeypatch.setattr(stages, '_delete_prefix', deleted)
     spec = dataclasses.replace(RISKS[Risk.FIRE], score_parts=MagicMock())
     with pytest.raises(ValueError, match='region_ids'):
         stages.plan_score(spec, OutputPaths(Risk.FIRE, 'v2.0.0'), True, region_ids=['y14_x5'])
@@ -228,7 +254,7 @@ def test_score_overwrite_with_subset_raises_before_deleting(
 def test_score_task_writes_its_part(monkeypatch: pytest.MonkeyPatch) -> None:
     # A Coiled task never plans or deletes, even if passed overwrite.
     scored, planned = MagicMock(), MagicMock()
-    monkeypatch.setattr(StorageConfig, 'delete_prefix', planned)
+    monkeypatch.setattr(stages, '_delete_prefix', planned)
     monkeypatch.setenv(stages.TASK_INPUT, 'y14_x5')
     out = OutputPaths(Risk.FLOOD, 'v2.0.0')
     spec = dataclasses.replace(RISKS[Risk.FLOOD], score=scored, score_parts=planned)
@@ -239,7 +265,7 @@ def test_score_task_writes_its_part(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_regions_overwrite_deletes_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
     deleted, written = [], MagicMock()
-    monkeypatch.setattr(StorageConfig, 'delete_prefix', deleted.append)
+    monkeypatch.setattr(stages, '_delete_prefix', deleted.append)
     monkeypatch.setattr(stages, 'write_regions', written)
     out = OutputPaths(Risk.FLOOD, 'v2.0.0')
     stages.regions(RISKS[Risk.FLOOD], out, overwrite=False)

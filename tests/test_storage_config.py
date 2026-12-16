@@ -46,26 +46,6 @@ def test_bad_risk():
         OutputPaths('avalanche', 'v2.0.0')
 
 
-def test_delete_prefix_local(local_root: Path) -> None:
-    for key in ('a/b/x', 'a/b/c/y', 'a/bc/z'):
-        (local_root / key).parent.mkdir(parents=True, exist_ok=True)
-        (local_root / key).touch()
-    StorageConfig().delete_prefix('a/b')
-    assert sorted(str(f.relative_to(local_root)) for f in local_root.rglob('*') if f.is_file()) == [
-        'a/bc/z'
-    ]
-
-
-@pytest.mark.parametrize('prefix', ['', '/', '/a', 'a/', '..'])
-def test_delete_prefix_rejects_bad_prefix(prefix: str, local_root: Path):
-    # obstore lists the whole bucket for '' and '/'.
-    (local_root / 'a').mkdir(parents=True)
-    (local_root / 'a/x').touch()
-    with pytest.raises(ValueError, match='prefix'):
-        StorageConfig().delete_prefix(prefix)
-    assert (local_root / 'a/x').exists()
-
-
 def test_exists(local_root: Path):
     assert not StorageConfig().exists('a/x')
     (local_root / 'a').mkdir(parents=True)

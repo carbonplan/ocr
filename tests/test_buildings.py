@@ -21,7 +21,7 @@ from ocr.buildings import (
 )
 from ocr.config import OVERTURE_RELEASE, TIGER_VINTAGE
 from ocr.duck import duckdb_connect
-from ocr.geoparquet import write_geoparquet
+from ocr.geoparquet import bbox_sql, write_geoparquet
 
 
 def _ds(crs: str = 'EPSG:4326') -> xr.Dataset:
@@ -169,6 +169,20 @@ def blocks(tmp_path: Path) -> Path:
     return out
 
 
+def _source(tmp_path: Path, geoms: dict[str, shapely.Geometry]) -> Path:
+    """Overture-like buildings: id, CRS84 geometry, bbox."""
+    out = tmp_path / 'source.parquet'
+    rows = ', '.join(f"('{k}', '{g.wkt}')" for k, g in geoms.items())
+    with duckdb_connect() as con:
+        con.sql(f"""
+            COPY (SELECT id, geometry, {bbox_sql('geometry')} AS bbox FROM (
+                SELECT id, ST_SetCRS(ST_GeomFromText(wkt), 'OGC:CRS84') AS geometry
+                FROM (VALUES {rows}) t(id, wkt)))
+            TO '{out}' (FORMAT parquet)
+        """)
+    return out
+
+
 def _square(x: float, y: float) -> shapely.Geometry:
     return shapely.box(x - H, y - H, x + H, y + H)
 
@@ -183,8 +197,9 @@ def _sampled(tmp_path: Path, **kwargs) -> pa.Table:
     return pq.read_table(out)
 
 
-def test_sample_buildings_tags_blocks(tmp_path: Path, blocks: Path, overture_source) -> None:
-    src = overture_source(
+def test_sample_buildings_tags_blocks(tmp_path: Path, blocks: Path) -> None:
+    src = _source(
+        tmp_path,
         {
             'a': _square(-99.5, 30.5),
             'b': _square(-98.5, 30.5),
@@ -200,15 +215,15 @@ def test_sample_buildings_tags_blocks(tmp_path: Path, blocks: Path, overture_sou
     assert b'notice' in tbl.schema.metadata
 
 
-def test_sample_buildings_bbox(tmp_path: Path, blocks: Path, overture_source) -> None:
-    src = overture_source({'a': _square(-99.5, 30.5), 'b': _square(-98.5, 30.5)})
+def test_sample_buildings_bbox(tmp_path: Path, blocks: Path) -> None:
+    src = _source(tmp_path, {'a': _square(-99.5, 30.5), 'b': _square(-98.5, 30.5)})
     tbl = _sampled(tmp_path, blocks=blocks, source=src, bbox=(-100, 30, -99, 31))
     assert tbl['id'].to_pylist() == ['a']
     swapped = _sampled(tmp_path, blocks=blocks, source=src, bbox=(-99, 31, -100, 30))
     assert swapped['id'].to_pylist() == ['a']
 
 
-def test_sample_buildings_values_follow_rows(tmp_path: Path, overture_source) -> None:
+def test_sample_buildings_values_follow_rows(tmp_path: Path) -> None:
     # One building per raster cell, split over two blocks, so the join returns rows in no set order;
     # the positional join must still put each cell's value on its own building.
     blocks = tmp_path / 'blocks.parquet'
@@ -220,7 +235,7 @@ def test_sample_buildings_values_follow_rows(tmp_path: Path, overture_source) ->
             TO '{blocks}' (FORMAT parquet)
         """)
     cells = {f'{i}{j}': _square(-99.5 + j, 30.5 + i) for i in range(4) for j in range(5)}
-    tbl = _sampled(tmp_path, blocks=blocks, source=overture_source(cells))
+    tbl = _sampled(tmp_path, blocks=blocks, source=_source(tmp_path, cells))
     got = {
         r['id']: (r['GEOID'], r['risk']) for r in tbl.select(['id', 'GEOID', 'risk']).to_pylist()
     }
@@ -229,7 +244,7 @@ def test_sample_buildings_values_follow_rows(tmp_path: Path, overture_source) ->
     }
 
 
-def test_sample_buildings_point_strategy(tmp_path: Path, overture_source) -> None:
+def test_sample_buildings_point_strategy(tmp_path: Path) -> None:
     # L-shape: centroid (~(-99.17, 30.83)) falls in the notch, block B; on-surface point is in A.
     blocks = tmp_path / 'blocks.parquet'
     with duckdb_connect() as con:
@@ -243,14 +258,14 @@ def test_sample_buildings_point_strategy(tmp_path: Path, overture_source) -> Non
         [(-99.9, 30.1), (-98.1, 30.1), (-98.1, 30.4), (-99.6, 30.4), (-99.6, 31.9), (-99.9, 31.9)]
     )
     assert shapely.within(ell.centroid, shapely.box(-99.5, 30.5, -98, 32))
-    src = overture_source({'l': ell})
+    src = _source(tmp_path, {'l': ell})
     got = _sampled(
         tmp_path, blocks=blocks, source=src, point_strategy=PointSamplingStrategy.ON_SURFACE
     )
     assert got['GEOID'].to_pylist() == ['A']
 
 
-def test_sample_buildings_projected_raster(tmp_path: Path, blocks: Path, overture_source) -> None:
+def test_sample_buildings_projected_raster(tmp_path: Path, blocks: Path) -> None:
     # EPSG:5070 grid (CF crs_wkt like the flood store, descending y), 1 km cells centred on building a's projected centroid.
     with duckdb_connect() as con:
         ((x0, y0),) = con.sql(
@@ -264,8 +279,8 @@ def test_sample_buildings_projected_raster(tmp_path: Path, blocks: Path, overtur
         .proj.assign_crs(spatial_ref='EPSG:5070')
         .proj.write_crs_info()
     )
-    src = overture_source(
-        {'a': _square(-99.5, 30.5), 'b': _square(-98.5, 30.5)}
+    src = _source(
+        tmp_path, {'a': _square(-99.5, 30.5), 'b': _square(-98.5, 30.5)}
     )  # b is ~96 km east: off
     out = tmp_path / 'sampled.parquet'
     sample_buildings(ds, out, blocks=blocks, source=src, temp_dir=tmp_path)
@@ -273,11 +288,9 @@ def test_sample_buildings_projected_raster(tmp_path: Path, blocks: Path, overtur
     assert sorted(got, key=lambda r: r['id']) == [{'id': 'a', 'fdp': 4.0}, {'id': 'b', 'fdp': None}]
 
 
-def test_sample_buildings_shared_edge_lowest_geoid(
-    tmp_path: Path, blocks: Path, overture_source
-) -> None:
+def test_sample_buildings_shared_edge_lowest_geoid(tmp_path: Path, blocks: Path) -> None:
     # A centroid exactly on the A|B edge matches both blocks; the lowest GEOID wins, one row per id.
-    src = overture_source({'edge': _square(-99.0, 30.5), 'a': _square(-99.5, 30.5)})
+    src = _source(tmp_path, {'edge': _square(-99.0, 30.5), 'a': _square(-99.5, 30.5)})
     tbl = _sampled(tmp_path, blocks=blocks, source=src)
     got = dict(zip(tbl['id'].to_pylist(), tbl['GEOID'].to_pylist(), strict=True))
     assert got == {'edge': 'A', 'a': 'A'}
